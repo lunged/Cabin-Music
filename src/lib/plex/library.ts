@@ -14,13 +14,17 @@ function container(data: any): any {
 function metas(c: any): Metadata[] {
 	return Array.isArray(c.Metadata) ? c.Metadata : [];
 }
-function page(c: any, start: number): PageResult {
-	return { items: metas(c), totalSize: c.totalSize ?? c.size ?? 0, offset: c.offset ?? start };
+function page(c: any, start: number, size: number, items = metas(c)): PageResult {
+	const offset = c.offset ?? start;
+	const end = offset + items.length;
+	// Some listings omit totalSize. A full page is worth probing once more.
+	return { items, offset, totalSize: c.totalSize ?? (items.length === size ? end + 1 : end) };
 }
 function mapHubs(c: any): Hub[] {
 	const hubs: any[] = Array.isArray(c.Hub) ? c.Hub : [];
 	return hubs
 		.map((h) => ({
+			key: typeof h.key === 'string' && /^\/(?![\/\\])/.test(h.key) ? h.key : undefined,
 			hubIdentifier: h.hubIdentifier ?? '',
 			title: h.title ?? '',
 			type: h.type ?? '',
@@ -62,6 +66,30 @@ export async function getHubs(sectionId: string, count = 12, signal?: AbortSigna
 	return mapHubs(container(data));
 }
 
+/** Page the listing advertised by a hub. Older servers can omit the listing key. */
+export async function getHubPage(
+	hub: Hub,
+	start: number,
+	size: number,
+	signal?: AbortSignal
+): Promise<PageResult> {
+	const data = await serverFetch<any>(hub.key ?? '/hubs/items', {
+		query: {
+			identifier: hub.key ? undefined : hub.hubIdentifier,
+			count: hub.key ? undefined : start + size,
+			'X-Plex-Container-Start': hub.key ? start : undefined,
+			'X-Plex-Container-Size': hub.key ? size : undefined
+		},
+		signal
+	});
+	const c = container(data);
+	const items: Metadata[] = c.Metadata ?? c.Directory ?? [];
+	if (hub.key) return page(c, start, size, items);
+	// /hubs/items accepts a count from the beginning of the hub.
+	const batch = items.slice(start, start + size);
+	return page({}, start, size, batch);
+}
+
 /** Paginated list of a section's artists(8)/albums(9)/tracks(10). */
 export async function getAll(
 	sectionId: string,
@@ -73,27 +101,28 @@ export async function getAll(
 		query: { type, sort, 'X-Plex-Container-Start': start, 'X-Plex-Container-Size': size },
 		signal
 	});
-	return page(container(data), start);
+	return page(container(data), start, size);
 }
 
 /** Loved tracks (userRating = 10 / 5 stars) in a section — for the Home "Loved" row. */
 export async function getLovedTracks(
 	sectionId: string,
-	opts: { size?: number } = {},
+	opts: { start?: number; size?: number } = {},
 	signal?: AbortSignal
 ): Promise<PageResult> {
-	const { size = 24 } = opts;
+	const { start = 0, size = 24 } = opts;
 	const data = await serverFetch<any>(`/library/sections/${sectionId}/all`, {
 		query: {
 			type: TYPE.track,
 			userRating: 10, // loved = 5 stars
 			sort: 'lastViewedAt:desc',
-			'X-Plex-Container-Start': 0,
+			'X-Plex-Container-Start': start,
 			'X-Plex-Container-Size': size
 		},
 		signal
 	});
-	const res = page(container(data), 0);
+	const res = page(container(data), start, size);
+	res.nextOffset = res.offset + res.items.length;
 	// Safety net in case a server ignores the filter — only show genuinely-loved tracks.
 	res.items = res.items.filter((t) => (t.userRating ?? 0) >= 9.5);
 	return res;
@@ -118,7 +147,7 @@ export async function getArtistAlbums(
 		},
 		signal
 	});
-	return page(container(data), 0);
+	return page(container(data), 0, size);
 }
 
 /** Children of an item: artist → albums, album → tracks. */
@@ -134,7 +163,7 @@ export async function getChildren(
 	};
 	if (sort) query.sort = sort;
 	const data = await serverFetch<any>(`/library/metadata/${ratingKey}/children`, { query, signal });
-	return page(container(data), start);
+	return page(container(data), start, size);
 }
 
 /** Sonically-similar items for a ratingKey (artist → similar artists, track → similar tracks).
@@ -172,7 +201,7 @@ export async function getPlaylists(
 		},
 		signal
 	});
-	return page(container(data), start);
+	return page(container(data), start, size);
 }
 
 export async function getPlaylistItems(
@@ -185,7 +214,7 @@ export async function getPlaylistItems(
 		query: { 'X-Plex-Container-Start': start, 'X-Plex-Container-Size': size },
 		signal
 	});
-	return page(container(data), start);
+	return page(container(data), start, size);
 }
 
 /** A single playlist's metadata (for the detail header). */

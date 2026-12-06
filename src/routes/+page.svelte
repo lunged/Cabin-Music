@@ -1,12 +1,12 @@
 <script lang="ts">
 	// Home — Plex-style hub rows for the active library, in the user's preferred order.
 	import { activeSection } from '$lib/stores/library.svelte';
-	import { getHubs, getPlaylists, findArtist, getLovedTracks, getAll, TYPE } from '$lib/plex/library';
+	import { getHubPage, getHubs, getPlaylists, findArtist, getLovedTracks, getAll, TYPE } from '$lib/plex/library';
 	import { playMixItem, playArtistRadio, playList } from '$lib/stores/player.svelte';
 	import { logEvent } from '$lib/stores/debug.svelte';
 	import HubRow from '$lib/components/HubRow.svelte';
 	import Icon from '$lib/components/Icon.svelte';
-	import type { Hub, Metadata } from '$lib/plex/types';
+	import type { Hub, Metadata, PageResult } from '$lib/plex/types';
 
 	type Kind = 'mixes' | 'recentlyPlayed' | 'recentlyAdded' | 'onThisDay' | 'playlists' | 'other';
 	type Row = {
@@ -16,7 +16,8 @@
 		variant?: 'tile' | 'mix';
 		tileSize?: number;
 		subtitleFor?: (m: Metadata) => string;
-		onItem?: (m: Metadata) => void;
+		load?: (start: number, size: number) => Promise<PageResult>;
+		onItem?: (m: Metadata, list: Metadata[]) => void;
 	};
 
 	let rows = $state<Row[]>([]);
@@ -56,6 +57,8 @@
 		if (s.includes('playlist')) return 'playlists';
 		return 'other';
 	}
+
+	const PREVIEW_SIZE = 16;
 
 	const ORDER: Record<Kind, number> = {
 		mixes: 0,
@@ -129,26 +132,36 @@
 		void playMixItem(m); // fallback: best-effort station resolution from the item itself
 	}
 
+	async function enrichMixItems(items: Metadata[], sectionId: string, signal: AbortSignal) {
+		return Promise.all(items.map(async (m) => {
+			const artist = await resolveMixArtist(m, sectionId, signal);
+			if (signal.aborted || !artist) return m;
+			mixArtistKey.set(mixId(m), artist.ratingKey);
+			return { ...m, thumb: artist.thumb ?? m.thumb, grandparentRatingKey: artist.ratingKey };
+		}));
+	}
+
 	async function enrichMixes(mixRow: Row, sectionId: string, signal: AbortSignal) {
-		const enriched = await Promise.all(
-			mixRow.items.map(async (m) => {
-				try {
-					const artist = await resolveMixArtist(m, sectionId, signal);
-					if (signal.aborted || !artist) return m;
-					mixArtistKey.set(mixId(m), artist.ratingKey);
-					return {
-						...m,
-						thumb: artist.thumb ?? m.thumb,
-						grandparentRatingKey: artist.ratingKey
-					} satisfies Metadata;
-				} catch {
-					return m;
-				}
-			})
-		);
+		const enriched = await enrichMixItems(mixRow.items, sectionId, signal);
 		if (signal.aborted) return;
 		rows = rows.map((r) => (r.key === mixRow.key ? { ...r, items: enriched } : r));
 		logEvent(`mixes: resolved ${enriched.filter((m) => mixArtistKey.has(mixId(m))).length}/${enriched.length} seed artists`);
+	}
+
+	function browseHub(hub: Hub, kind: Kind, sectionId: string, signal: AbortSignal): Row['load'] {
+		if (kind === 'recentlyAdded' && (!hub.key || hub.more === false)) {
+			const mediaType = hub.type in TYPE ? hub.type : hub.items[0]?.type;
+			const type = TYPE[mediaType as keyof typeof TYPE];
+			if (type) return (start, size) => getAll(sectionId, { type, start, size, sort: 'addedAt:desc' }, signal);
+		}
+		if (!(hub.more ?? hub.items.length >= PREVIEW_SIZE)) return;
+		return async (start, size) => {
+			const page = await getHubPage(hub, start, size, signal);
+			if (kind === 'mixes' && !signal.aborted) {
+				page.items = await enrichMixItems(page.items, sectionId, signal);
+			}
+			return page;
+		};
 	}
 
 	// "Shuffle all" — play a random sample of the whole library (one-tap "just play something").
@@ -178,7 +191,10 @@
 				key: 'loved',
 				title: 'Loved',
 				items,
-				onItem: (t: Metadata) => playList(items, Math.max(0, items.indexOf(t)))
+				load: loved.totalSize > (loved.nextOffset ?? items.length)
+						? (start, size) => getLovedTracks(sectionId, { start, size }, signal)
+						: undefined,
+					onItem: (track, list) => playList(list, list.indexOf(track))
 			};
 			rows = [...rows, row]; // append at the bottom of the page
 
@@ -191,8 +207,9 @@
 		loading = true;
 		error = null;
 		rows = [];
+		mixArtistKey.clear();
 		try {
-			const hubs = await getHubs(sectionId, 16, signal);
+			const hubs = await getHubs(sectionId, PREVIEW_SIZE, signal);
 			if (signal.aborted) return;
 			logEvent(`hubs: ${hubs.map((h) => `${h.hubIdentifier}(${h.items.length})`).join(', ') || 'none'}`);
 			const mi = hubs.find((h) => kindOf(h) === 'mixes')?.items?.[0];
@@ -205,6 +222,7 @@
 					key: hub.hubIdentifier,
 					title: labelFor(kind, hub, sectionTitle),
 					items: hub.items,
+					load: browseHub(hub, kind, sectionId, signal),
 					variant: kind === 'mixes' ? ('mix' as const) : undefined,
 					tileSize: kind === 'mixes' ? 220 : undefined,
 					subtitleFor: kind === 'onThisDay' ? yearsAgo : undefined,
@@ -214,15 +232,21 @@
 			const hasPlaylists = hubs.some((h) => kindOf(h) === 'playlists');
 			if (!hasPlaylists) {
 				try {
-					const pl = await getPlaylists({ size: 16 }, signal);
+					const pl = await getPlaylists({ size: PREVIEW_SIZE }, signal);
 					if (!signal.aborted && pl.items.length) {
-						built.push({ key: 'recent.playlists', title: 'Recent playlists', items: pl.items });
+						built.push({
+							key: 'recent.playlists', title: 'Recent playlists', items: pl.items,
+							load: pl.totalSize > pl.items.length
+								? (start, size) => getPlaylists({ start, size }, signal)
+								: undefined
+						});
 					}
 				} catch {
 					/* playlists are best-effort */
 				}
 			}
 
+			if (signal.aborted) return;
 			rows = built.filter((r) => r.items.length > 0);
 
 			// Fill in mix art + included-artists after first paint (each mix needs its tracks fetched).
@@ -256,6 +280,7 @@
 			<HubRow
 				title={row.title}
 				items={row.items}
+				load={row.load}
 				variant={row.variant}
 				tileSize={row.tileSize}
 				subtitleFor={row.subtitleFor}

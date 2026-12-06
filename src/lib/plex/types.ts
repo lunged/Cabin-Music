@@ -97,6 +97,7 @@ export interface Metadata {
 
 /** A home/search hub — a titled row of items. */
 export interface Hub {
+	key?: string;
 	hubIdentifier: string;
 	title: string;
 	type: string;
@@ -107,6 +108,8 @@ export interface Hub {
 
 /** A paginated list response. */
 export interface PageResult {
+	/** Next server offset when client-side filtering removes some results. */
+	nextOffset?: number;
 	items: Metadata[];
 	totalSize: number;
 	offset: number;
